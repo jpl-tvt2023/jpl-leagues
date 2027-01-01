@@ -29,6 +29,12 @@
  * round-trips and was killed mid-sweep with a bare 504. A kill is worse than a short pass — it
  * skips sync.ts's `finally`, stranding the settle lock.
  *
+ * The deadline is measured from the START OF THIS REQUEST, because the first pass runs the roster
+ * sync before settle. It once wrote one UPDATE per changed entrant, and after a few unsettled
+ * gameweeks every entrant has changed: 237 sequential Turso writes took ~53s on their own, settle
+ * then started a full 40s fan-out, and the call was killed at 60s (2027-01-01). The roster writes
+ * are chunked upserts now, and a slow roster only shortens the settle pass that follows it.
+ *
  * This route — and this route alone — is where the expensive settle sweep can be triggered. No
  * public route does this; see the docblock on lib/fpl-classic/sync.ts.
  */
@@ -44,6 +50,10 @@ import { syncRoster, settleGameweeks, refreshGameweek, freezeAwards } from "@/li
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest, { params }: { params: Promise<{ leagueId: string }> }) {
+  // The settle deadline is measured from here, not from when settle takes its lock: the default
+  // path runs the roster sync first in this same invocation, and its time counts against the same
+  // 60s ceiling.
+  const requestStartedAt = Date.now();
   if (!isSuperAdmin(request)) {
     return NextResponse.json({ error: "Superadmin access required" }, { status: 403 });
   }
@@ -77,7 +87,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       return NextResponse.json({ ...result, done: true });
     }
     if (step === "settle") {
-      const result = await settleGameweeks(leagueId);
+      const result = await settleGameweeks(leagueId, { startedAt: requestStartedAt });
       return NextResponse.json(result);
     }
     if (step === "freeze") {
@@ -88,7 +98,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     // No step given: the common case. Roster first (keeps names/totals current — first pass only),
     // then one settle pass, then — once the sweep is done — freeze whatever it made newly eligible.
     const rosterResult = skipRoster ? { ok: true as const, error: undefined } : await syncRoster(leagueId);
-    const settleResult = await settleGameweeks(leagueId);
+    const settleResult = await settleGameweeks(leagueId, { startedAt: requestStartedAt });
     const freezeResult = settleResult.ok && settleResult.done ? await freezeAwards(leagueId) : { ok: true, frozen: [] as string[] };
 
     return NextResponse.json({

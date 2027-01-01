@@ -26,9 +26,14 @@ const STUB_ENTRANT_COUNT = 120;
  * default 900001 league that the other fpl-classic specs depend on — and stub state is global
  * across spec files for the whole run.
  */
-async function seedClassicLeague(request: APIRequestContext, fplLeagueId: number, entryCount: number) {
+/**
+ * `firstEntryId` keeps each league's managers disjoint. Entry histories are cached by FPL entry id
+ * across leagues, so two leagues sharing ids would read each other's cached histories — from a
+ * different simulated world.
+ */
+async function seedClassicLeague(request: APIRequestContext, fplLeagueId: number, entryCount: number, firstEntryId = 800_001) {
   await apiSignInSuperadmin(request);
-  const entryIds = Array.from({ length: entryCount }, (_, i) => 800_001 + i);
+  const entryIds = Array.from({ length: entryCount }, (_, i) => firstEntryId + i);
   const current = await request.get("/api/test-fpl-stub/control").then((r) => r.json());
   await request.post("/api/test-fpl-stub/control", {
     data: {
@@ -254,5 +259,167 @@ test.describe.serial("FPL Classic — settle sweep and award freezing", () => {
       const res = await request.post(`/api/superadmin/fpl-classic/${leagueId}/process`, { data: { gw }, failOnStatusCode: false });
       expect(res.status(), `GW${gw}`).toBe(400);
     }
+  });
+});
+
+/**
+ * The first Process after several unsettled gameweeks, and the ways a pass can come back empty.
+ *
+ * Every entrant's total moves each gameweek, so after a gap the roster sync rewrites the whole
+ * league. Production's 237-entrant league spent ~53s doing that one UPDATE at a time and was
+ * killed at the 60s ceiling before settle began (2027-01-01), leaving it at GW11 with GW12-18
+ * concluded. The sync is chunked upserts now; the first test pins what those must preserve.
+ *
+ * The other two pin that an empty pass SAYS why. Both used to come back as a quiet success: an FPL
+ * status outage as "done, settled through GW<old>", refused histories as done:false forever.
+ */
+test.describe.serial("FPL Classic — catching up after several gameweeks", () => {
+  const FPL_LEAGUE_ID = 910_002;
+  const FIRST_ENTRY = 820_001;
+  let leagueId: string;
+
+  const control = (request: APIRequestContext, data: Record<string, unknown>) =>
+    request.post("/api/test-fpl-stub/control", { data });
+
+  test.beforeAll(async ({ request }) => {
+    await apiSignInSuperadmin(request);
+    await control(request, { finishedThrough: 2, liveGw: null, failRoutes: [] });
+    const league = await seedClassicLeague(request, FPL_LEAGUE_ID, STUB_ENTRANT_COUNT, FIRST_ENTRY);
+    leagueId = league.id;
+  });
+
+  test.afterAll(async ({ request }) => {
+    await apiSignInSuperadmin(request);
+    await control(request, { finishedThrough: 0, liveGw: null, failRoutes: [] });
+  });
+
+  test("one roster sync rewrites every moved total, keeps row ids and eligibility floors, adds joiners, retires leavers", async ({ request }) => {
+    await apiSignInSuperadmin(request);
+    const db = testDb();
+    const before = await db.select().from(schema.fplClassicEntrants).where(eq(schema.fplClassicEntrants.leagueId, leagueId));
+    expect(before.length).toBe(STUB_ENTRANT_COUNT);
+
+    // Three more gameweeks conclude; one manager leaves the mini-league and one joins.
+    const leaver = FIRST_ENTRY;
+    const joiner = FIRST_ENTRY + STUB_ENTRANT_COUNT;
+    const current = await request.get("/api/test-fpl-stub/control").then((r) => r.json());
+    const stubLeague = current.classicLeagues[String(FPL_LEAGUE_ID)];
+    await control(request, {
+      finishedThrough: 5,
+      classicLeagues: {
+        ...current.classicLeagues,
+        [String(FPL_LEAGUE_ID)]: { ...stubLeague, entryIds: [...stubLeague.entryIds.filter((id: number) => id !== leaver), joiner] },
+      },
+    });
+
+    const result = await process(request, leagueId, { step: "roster" });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+
+    // What FPL now reports, straight from the stub's own standings pages.
+    const totals = new Map<number, number>();
+    for (let page = 1; page <= 5; page++) {
+      const body = await request.get(`/api/test-fpl-stub/leagues-classic/${FPL_LEAGUE_ID}/standings/?page_standings=${page}`).then((r) => r.json());
+      for (const r of body.standings.results as { entry: number; total: number }[]) totals.set(r.entry, r.total);
+      if (!body.standings.has_next) break;
+    }
+
+    const after = await db.select().from(schema.fplClassicEntrants).where(eq(schema.fplClassicEntrants.leagueId, leagueId));
+    expect(after.length, "the leaver is kept (soft-deleted), the joiner added").toBe(STUB_ENTRANT_COUNT + 1);
+    const byFplId = new Map(after.map((e) => [e.fplEntryId, e]));
+
+    let moved = 0;
+    for (const old of before) {
+      const row = byFplId.get(old.fplEntryId)!;
+      // The SAME row: every settled gameweek row and frozen award points at this id.
+      expect(row.id).toBe(old.id);
+      expect(row.firstSeenGw, "an upsert must not reset the award-eligibility floor").toBe(old.firstSeenGw);
+      if (old.fplEntryId === leaver) {
+        expect(row.isActive).toBe(false);
+        continue;
+      }
+      expect(row.isActive).toBe(true);
+      expect(row.totalPoints).toBe(totals.get(old.fplEntryId));
+      if (row.totalPoints !== old.totalPoints) moved++;
+    }
+    expect(moved, "the scenario only means something if (nearly) every total moved").toBeGreaterThan(STUB_ENTRANT_COUNT * 0.9);
+
+    // A joiner's floor is the gameweek the sync ran in: the one after the last concluded.
+    const listing = await request.get("/api/superadmin/fpl-classic/leagues").then((r) => r.json());
+    const listed = listing.leagues.find((l: { id: string }) => l.id === leagueId);
+    const joined = byFplId.get(joiner);
+    expect(joined?.isActive).toBe(true);
+    expect(joined!.firstSeenGw).toBe(listed.lastConcludedGw + 1);
+    expect(joined!.totalPoints).toBe(totals.get(joiner));
+
+    const [config] = await db.select().from(schema.fplClassicConfig).where(eq(schema.fplClassicConfig.leagueId, leagueId)).limit(1);
+    expect(config.entrantCount).toBe(STUB_ENTRANT_COUNT);
+    expect(config.lastSyncError).toBeNull();
+  });
+
+  test("a roster sync with nothing changed writes nothing", async ({ request }) => {
+    await apiSignInSuperadmin(request);
+    const db = testDb();
+    const stamp = async () => new Map(
+      (await db.select().from(schema.fplClassicEntrants).where(eq(schema.fplClassicEntrants.leagueId, leagueId)))
+        .map((e) => [e.id, e.updatedAt.getTime()]),
+    );
+    const before = await stamp();
+    // updatedAt has one-second resolution; make sure a rewrite could not hide inside it.
+    await new Promise((r) => setTimeout(r, 1_100));
+    const result = await process(request, leagueId, { step: "roster" });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(await stamp()).toEqual(before);
+  });
+
+  test("a pass where FPL returns no histories says so and leaves the cursor alone", async ({ request }) => {
+    await apiSignInSuperadmin(request);
+    const db = testDb();
+    // 503, the stub's default failStatus: an FPL failure that does not trip the gateway breaker,
+    // which would refuse background calls for every spec after this one.
+    await control(request, { failRoutes: ["entry/history"] });
+    try {
+      const result = await process(request, leagueId, { skipRoster: true });
+      expect(result.ok).toBe(false);
+      expect(result.done).toBe(false);
+      expect(result.settleError).toMatch(/FPL returned no histories/);
+      expect(result.settledThroughGw).toBe(0);
+    } finally {
+      await control(request, { failRoutes: [] });
+    }
+    const rows = await db.select().from(schema.fplClassicEntryGws).where(eq(schema.fplClassicEntryGws.leagueId, leagueId));
+    expect(rows.length).toBe(0);
+  });
+
+  test("when FPL cannot say which gameweeks have concluded, Process and the listing say so — never 'up to date'", async ({ request }) => {
+    await apiSignInSuperadmin(request);
+    await control(request, { failRoutes: ["event-status", "fixtures", "bootstrap-static"] });
+    try {
+      const sweep = await process(request, leagueId, { skipRoster: true });
+      expect(sweep.ok).toBe(false);
+      expect(sweep.done, "an outage must not read as caught up").toBe(false);
+      expect(sweep.settleError).toMatch(/Can't tell which gameweeks FPL has concluded/);
+
+      // Process GWn too — an outage is retryable, so not a 400 "out of range".
+      const gwRes = await request.post(`/api/superadmin/fpl-classic/${leagueId}/process`, { data: { gw: 1 }, failOnStatusCode: false });
+      expect(gwRes.status()).toBe(200);
+      expect((await gwRes.json()).settleError).toMatch(/Can't tell which gameweeks FPL has concluded/);
+
+      const listing = await request.get("/api/superadmin/fpl-classic/leagues").then((r) => r.json());
+      expect(listing.fplStatus.source).toBe("unavailable");
+    } finally {
+      await control(request, { failRoutes: [] });
+    }
+  });
+
+  test("once FPL answers again, Process catches up every pending gameweek", async ({ request }) => {
+    await apiSignInSuperadmin(request);
+    const result = await processUntilDone(request, leagueId);
+    expect(result.settledThroughGw).toBe(5);
+    expect(result.remainingEntrants).toBe(0);
+
+    const db = testDb();
+    const rows = await db.select().from(schema.fplClassicEntryGws).where(eq(schema.fplClassicEntryGws.leagueId, leagueId));
+    // The joiner's floor is GW6, so only the STUB_ENTRANT_COUNT - 1 remaining founders have GW1-5 rows.
+    expect(rows.length).toBe((STUB_ENTRANT_COUNT - 1) * 5);
   });
 });
