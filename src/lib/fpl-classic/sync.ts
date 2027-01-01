@@ -30,6 +30,7 @@ import {
   claimClassicSettleLock, releaseClassicSettleLock,
 } from "./cache";
 import { monthKeyFromDeadline } from "./months";
+import { orderSettleBatch } from "./settle-batch";
 import { AWARD_DEFINITIONS, allScopes, isScopeReady, type AwardContext } from "./awards";
 
 /**
@@ -319,9 +320,16 @@ export async function settleGameweeks(leagueId: string, opts?: { startedAt?: num
       return { ok: true, done: true, settledThroughGw: newCursor, remainingEntrants: 0 };
     }
 
-    const batch = pending.slice(0, ENTRANT_BATCH);
+    // One MGET across EVERY pending entrant, not just the first ENTRANT_BATCH: whoever is already
+    // cached goes into this pass first and costs no FPL call, and a cached copy that stops short of
+    // lastConcludedGw counts as a miss. See orderSettleBatch for the pass this was learned on.
+    const { batch, usable: cached } = orderSettleBatch(
+      pending,
+      await getCachedEntryHistories(pending.map((e) => String(e.fplEntryId))),
+      lastConcludedGw,
+      ENTRANT_BATCH,
+    );
     const fplIds = batch.map((e) => String(e.fplEntryId));
-    const cached = await getCachedEntryHistories(fplIds);
 
     const monthKeyByGw = await loadMonthKeyByGw();
 

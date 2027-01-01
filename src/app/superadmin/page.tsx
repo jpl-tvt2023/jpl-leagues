@@ -898,7 +898,11 @@ Frozen awards will not change — use Recompute awards afterward if scores moved
         if (typeof stopReason === "string" && stopReason) {
           log(stopReason.includes("already in progress")
             ? "Another sweep holds the lock. If none is running it will clear within 90s — then press Process again."
-            : `Pass ${call} stopped: ${stopReason}`);
+            // FPL pushing back on Vercel (403/429) trips the gateway breaker for 5 minutes; every
+            // pass until then is refused. Said plainly, because the raw reason reads like a fault.
+            : stopReason.includes("circuit breaker")
+              ? `Pass ${call} stopped: FPL is refusing requests for now (rate limit). Progress so far is saved — wait 5 minutes, then press Process again.`
+              : `Pass ${call} stopped: ${stopReason}`);
           return lastMessage;
         }
         const frozen = Array.isArray(data.frozen) && data.frozen.length > 0 ? ` · froze ${data.frozen.join(", ")}` : "";
