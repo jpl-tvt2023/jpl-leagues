@@ -9,6 +9,7 @@ import { GwNavigator } from "@/components/GwNavigator";
 import { LiveFreshness } from "@/components/LiveFreshness";
 import { useLeague } from "@/lib/league-context";
 import { RankPill, type AwardGroup, type MonthOption } from "../fpl-classic/awards-shared";
+import { isCutoffBoundary } from "@/lib/fpl-classic/leaderboard";
 
 interface StandingsRow {
   entrantId: string;
@@ -170,13 +171,10 @@ export function FplClassicStandings() {
                   </thead>
                   <tbody>
                     {data.standings.rows.map((row, i) => {
-                      // The divider renders once per rank BOUNDARY, not once per row — a tie at
-                      // the cut (several rows sharing rank === winnerCutRank) must not print the
-                      // same "Top N% cutoff" line once per tied row. Only the LAST row still at
-                      // or before the cut rank (i.e. the next row's rank has moved past it, or
-                      // this is the final row) draws it.
-                      const nextRank = data.standings.rows[i + 1]?.rank;
-                      const isLastAtCut = row.rank === data.standings.winnerCutRank && nextRank !== data.standings.winnerCutRank;
+                      // Once, below the LAST row ranked at or above the cut — never once per tied
+                      // row, and never skipped when a tie jumps over the cut rank itself (T58 then
+                      // 61 with the cut at 60). See isCutoffBoundary.
+                      const isLastAtCut = isCutoffBoundary(data.standings.rows, i, data.standings.winnerCutRank);
                       return (
                         <Fragment key={row.entrantId}>
                           <tr

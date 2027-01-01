@@ -75,3 +75,21 @@ export function topN<T extends Rankable>(rows: T[], n: number): Ranked<T>[] {
   const ranked = rankRows(rows);
   return ranked.filter((r) => r.rank <= n);
 }
+
+/**
+ * Whether the "Top N% cutoff" line belongs directly below `rows[index]`, for rows in rank order.
+ *
+ * It goes below the LAST row ranked at or above the cut — once, at the boundary, however many rows
+ * are tied there. The same rule as `topN`: the cut is by rank, so a tie straddling it is inside.
+ *
+ * The standings page used to test `rank === cutRank`, which only finds a boundary when some row
+ * holds that exact rank. Competition ranking skips the ranks a tie consumes, so a tie across the
+ * cut made the line vanish: JPL India Season 10 (cut at 60) had three managers at T58 and the next
+ * at 61, and its table showed no cutoff at all (2027-01-01).
+ */
+export function isCutoffBoundary(rows: { rank: number }[], index: number, cutRank: number): boolean {
+  const rank = rows[index]?.rank;
+  if (rank === undefined || rank > cutRank) return false;
+  const nextRank = rows[index + 1]?.rank;
+  return nextRank === undefined || nextRank > cutRank;
+}

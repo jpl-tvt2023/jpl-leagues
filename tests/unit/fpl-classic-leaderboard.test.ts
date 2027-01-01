@@ -10,7 +10,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rankRows, topN, type Rankable } from "../../src/lib/fpl-classic/leaderboard";
+import { rankRows, topN, isCutoffBoundary, type Rankable } from "../../src/lib/fpl-classic/leaderboard";
 
 function row(entrantId: string, value: number, name = entrantId, tieBreak: number | null = null): Rankable {
   return { entrantId, value, name, tieBreak };
@@ -95,4 +95,33 @@ test("topN with no ties returns exactly N rows when there are more than N", () =
 test("topN with fewer rows than N returns all of them", () => {
   const rows = [row("a", 90), row("b", 80)];
   assert.equal(topN(rows, 10).length, 2);
+});
+
+/** Indexes the cutoff line is drawn below, for rows with these ranks. */
+const cutoffAt = (ranks: number[], cutRank: number) =>
+  ranks.map((rank) => ({ rank })).flatMap((_, i, rows) => (isCutoffBoundary(rows, i, cutRank) ? [i] : []));
+
+test("cutoff line: below the row holding the cut rank", () => {
+  assert.deepEqual(cutoffAt([1, 2, 3, 4, 5], 3), [2]);
+});
+
+test("cutoff line: a tie that jumps OVER the cut rank still gets it, below the last tied row", () => {
+  // JPL India Season 10 on 2027-01-01: cut at 60, three managers at T58, next at 61. No row holds
+  // rank 60, and the old `rank === cutRank` test drew no line at all.
+  assert.deepEqual(cutoffAt([56, 56, 58, 58, 58, 61, 62], 60), [4]);
+  // The stub league the standings spec renders: cut at 36, T35 ×3, then 38.
+  assert.deepEqual(cutoffAt([34, 35, 35, 35, 38], 36), [3]);
+});
+
+test("cutoff line: a tie AT the cut rank draws it once, below the last tied row", () => {
+  assert.deepEqual(cutoffAt([1, 2, 3, 3, 3, 6], 3), [4]);
+});
+
+test("cutoff line: a cut at or past the last rank sits below the final row", () => {
+  assert.deepEqual(cutoffAt([1, 2, 2], 3), [2]);
+});
+
+test("cutoff line: never above the first row — a tie across rank 1 is all inside", () => {
+  assert.deepEqual(cutoffAt([1, 1, 1, 4], 2), [2]);
+  assert.deepEqual(cutoffAt([], 1), []);
 });
