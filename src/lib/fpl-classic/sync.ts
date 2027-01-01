@@ -18,7 +18,7 @@ import { describeDbError, withDbRetry } from "@/lib/db/errors";
 import { fplClassicConfig, fplClassicEntrants, fplClassicEntryGws, fplClassicAwards, auditLogs } from "@/lib/db/schema";
 import { eq, and, inArray, lte, asc, sql } from "drizzle-orm";
 import { generateId } from "@/lib/id";
-import { getActiveFplGameweek, entryHistoryTtl } from "@/lib/fpl/event-status";
+import { getActiveFplGameweek, entryHistoryTtl, type ActiveGameweek } from "@/lib/fpl/event-status";
 import { fetchClassicLeagueStandings } from "@/lib/fpl/classic-league";
 import { fetchTeamHistory } from "@/lib/fpl";
 import { fetchGameweekDeadlines } from "@/lib/fpl/gw-calendar";
@@ -143,52 +143,67 @@ export async function syncRoster(leagueId: string): Promise<{ ok: boolean; entra
     const existingByFplId = new Map(existing.map((e) => [e.fplEntryId, e]));
     const seenFplIds = new Set<number>();
 
-    // One round-trip per CHANGED entrant, not per entrant. The settle sweep calls this on every
-    // pass, so on a 237-entrant league the old shape spent ~237 sequential libSQL round-trips
-    // re-writing identical rows before any real work began — a large slice of a 60s budget, paid
-    // five times over. Inserts are batched; updates only fire where a field actually moved.
-    const toInsert: (typeof fplClassicEntrants.$inferInsert)[] = [];
+    // One upsert per CHUNK of changed-or-new entrants — never one statement per entrant.
+    //
+    // Skipping unchanged rows is not enough on its own: totalPoints moves for EVERY entrant every
+    // gameweek, so after a gap of a few gameweeks the changed set is the whole league. The old
+    // per-entrant UPDATE then cost ~237 sequential Turso round-trips, ~53s by itself — the first
+    // pass was killed at the 60s ceiling before settle fetched anything, and the kill stranded the
+    // settle lock (JPL India Season 10, 2027-01-01: stuck at GW11 with GW12–18 concluded).
+    const now = new Date();
+    const toUpsert: (typeof fplClassicEntrants.$inferInsert)[] = [];
 
     for (const entry of fresh.entries) {
       seenFplIds.add(entry.entry);
       const row = existingByFplId.get(entry.entry);
-      if (!row) {
-        toInsert.push({
-          id: generateId(),
-          leagueId,
-          fplEntryId: entry.entry,
-          entryName: entry.entryName,
-          playerName: entry.playerName,
-          firstSeenGw: currentGw,
-          totalPoints: entry.total,
-          lastRank: entry.rank,
-          isActive: true,
-        });
-        continue;
-      }
       const unchanged =
+        row !== undefined &&
         row.entryName === entry.entryName &&
         row.playerName === entry.playerName &&
         row.totalPoints === entry.total &&
         row.lastRank === entry.rank &&
         row.isActive;
       if (unchanged) continue;
-      await db.update(fplClassicEntrants)
-        .set({ entryName: entry.entryName, playerName: entry.playerName, totalPoints: entry.total, lastRank: entry.rank, isActive: true, updatedAt: new Date() })
-        .where(eq(fplClassicEntrants.id, row.id));
+      toUpsert.push({
+        id: row?.id ?? generateId(),
+        leagueId,
+        fplEntryId: entry.entry,
+        entryName: entry.entryName,
+        playerName: entry.playerName,
+        firstSeenGw: row?.firstSeenGw ?? currentGw,
+        totalPoints: entry.total,
+        lastRank: entry.rank,
+        isActive: true,
+        updatedAt: now,
+      });
     }
 
-    // Chunked: SQLite caps bound variables per statement, and these rows carry ~9 columns each.
-    for (let i = 0; i < toInsert.length; i += 50) {
-      await db.insert(fplClassicEntrants).values(toInsert.slice(i, i + 50));
+    // Chunked: SQLite caps bound variables per statement, and these rows carry ~12 columns each.
+    // Idempotent, so a single Turso blip is retried rather than failing the pass.
+    for (let i = 0; i < toUpsert.length; i += ROW_CHUNK) {
+      const chunk = toUpsert.slice(i, i + ROW_CHUNK);
+      await withDbRetry("fpl-classic roster upsert", () => db.insert(fplClassicEntrants).values(chunk).onConflictDoUpdate({
+        target: [fplClassicEntrants.leagueId, fplClassicEntrants.fplEntryId],
+        // id, firstSeenGw and createdAt deliberately absent: an existing entrant keeps its row id
+        // (every settled row and award points at it) and its award-eligibility floor.
+        set: {
+          entryName: sql`excluded.entry_name`,
+          playerName: sql`excluded.player_name`,
+          totalPoints: sql`excluded.total_points`,
+          lastRank: sql`excluded.last_rank`,
+          isActive: sql`excluded.is_active`,
+          updatedAt: sql`excluded.updated_at`,
+        },
+      }));
     }
 
     // Present before, absent now — soft-deactivate. Never delete: their settled rows and any
     // award already won must outlive their membership.
-    for (const row of existing) {
-      if (!seenFplIds.has(row.fplEntryId) && row.isActive) {
-        await db.update(fplClassicEntrants).set({ isActive: false, updatedAt: new Date() }).where(eq(fplClassicEntrants.id, row.id));
-      }
+    const toDeactivate = existing.filter((row) => !seenFplIds.has(row.fplEntryId) && row.isActive).map((row) => row.id);
+    for (let i = 0; i < toDeactivate.length; i += ROW_CHUNK) {
+      const ids = toDeactivate.slice(i, i + ROW_CHUNK);
+      await withDbRetry("fpl-classic roster deactivate", () =>
+        db.update(fplClassicEntrants).set({ isActive: false, updatedAt: now }).where(inArray(fplClassicEntrants.id, ids)));
     }
 
     await db.update(fplClassicConfig)
@@ -215,15 +230,35 @@ export interface SettleResult {
 }
 
 /**
+ * When FPL cannot say which gameweeks have concluded, `lastConcludedGw` would fall back to 0 and
+ * every caller would read "nothing to do": the Operations row showed "up to date" and Process
+ * reported success at the old cursor while FPL was refusing Vercel (Dec 2026). A real read that
+ * simply has no concluded gameweek yet (pre-GW1) is NOT this — it carries a non-"unavailable"
+ * source and stays a quiet no-op.
+ */
+function fplStatusUnavailableError(active: ActiveGameweek | null): string | null {
+  if (active && active.source !== "unavailable") return null;
+  return `Can't tell which gameweeks FPL has concluded (${active?.detail ?? "status check failed"}). Nothing was processed — try again in a few minutes.`;
+}
+
+/**
  * Settle as many concluded gameweeks as fit in one call (bounded to ENTRANT_BATCH entrants'
  * histories). Call repeatedly until `done` — the same browser-loop pattern the existing
  * Operations tab already uses for the shared scoring orchestrator.
+ *
+ * `startedAt` is when the surrounding request began. The process route runs the roster sync first
+ * in the same invocation, so the fetch deadline must count that time too — measured from the lock
+ * claim alone, a slow roster sync pushed the fan-out straight past the 60s ceiling.
  */
-export async function settleGameweeks(leagueId: string): Promise<SettleResult> {
+export async function settleGameweeks(leagueId: string, opts?: { startedAt?: number }): Promise<SettleResult> {
   const config = await loadConfig(leagueId);
   if (!config) return { ok: false, done: true, settledThroughGw: 0, remainingEntrants: 0, error: "League configuration not found" };
 
   const active = await getActiveFplGameweek().catch(() => null);
+  const statusError = fplStatusUnavailableError(active);
+  if (statusError) {
+    return { ok: false, done: false, settledThroughGw: config.settledThroughGw, remainingEntrants: -1, error: statusError };
+  }
   const lastConcludedGw = active?.lastConcludedGw ?? 0;
 
   if (config.settledThroughGw >= lastConcludedGw) {
@@ -231,13 +266,20 @@ export async function settleGameweeks(leagueId: string): Promise<SettleResult> {
     return { ok: true, done: true, settledThroughGw: config.settledThroughGw, remainingEntrants: 0 };
   }
 
+  // Whatever ran earlier in this request already spent the budget: hand back a short pass without
+  // taking the lock. Not an error — the browser loop simply calls again (skipping the roster), and
+  // that pass gets the whole deadline.
+  if (opts?.startedAt !== undefined && Date.now() - opts.startedAt > SETTLE_DEADLINE_MS) {
+    return { ok: true, done: false, settledThroughGw: config.settledThroughGw, remainingEntrants: -1 };
+  }
+
   const won = await claimClassicSettleLock(leagueId);
   if (!won) {
     return { ok: false, done: false, settledThroughGw: config.settledThroughGw, remainingEntrants: -1, error: "A settle sweep is already in progress for this league" };
   }
 
-  // Clock starts once we hold the lock — everything before it is a couple of cheap queries.
-  const settleStartedAt = Date.now();
+  // The deadline clock: the request's own start when the caller gave one, else the lock claim.
+  const settleStartedAt = opts?.startedAt ?? Date.now();
 
   try {
     const allActive = await db
@@ -284,6 +326,11 @@ export async function settleGameweeks(leagueId: string): Promise<SettleResult> {
     const monthKeyByGw = await loadMonthKeyByGw();
 
     const missingIds = fplIds.filter((id) => !cached.has(id));
+    // Why a pass got nothing back, when it got nothing back. A gateway refusal (breaker open, a
+    // scoring run holding the lock, budget spent) stops admission for the rest of the pass, the
+    // same as refreshGameweek — every further call would be refused too.
+    const refusal = { reason: null as string | null };
+    let fetchFailures = 0;
     if (missingIds.length > 0) {
       // Shared key: a 24h write here also pins the live gameweek's points for the
       // TVT FPL League table and the PL fixture card, which read the same entries.
@@ -295,21 +342,41 @@ export async function settleGameweeks(leagueId: string): Promise<SettleResult> {
           // strictly worse than a short pass: it skips the `finally` below, so the settle lock is
           // never released and every retry for the next SETTLE_LOCK_SECONDS silently no-ops.
           // Whoever we skip simply stays pending for the next call.
-          if (Date.now() - settleStartedAt > SETTLE_DEADLINE_MS) return;
+          if (refusal.reason || Date.now() - settleStartedAt > SETTLE_DEADLINE_MS) return;
           try {
             const history = await fetchTeamHistory(fplId, "background");
             await setCachedEntryHistory(fplId, history, historyTtl);
             cached.set(fplId, { ...history, cachedAt: new Date().toISOString() });
-          } catch {
+          } catch (err) {
             // One unreadable manager must not fail the whole batch — they simply stay pending
             // for the next call, same as anyone this call never got to.
+            if (err instanceof FplUnavailableError) refusal.reason = err.message;
+            else fetchFailures++;
           }
         }),
       ).catch((err) => {
         if (!(err instanceof FplUnavailableError)) throw err;
         // Budget exhausted or breaker open — whatever landed in `cached` up to this point is
         // still used below; the rest stay pending for the next call.
+        refusal.reason ??= err.message;
       });
+    }
+
+    // Nothing in this batch is readable AND FPL said why: report it rather than return a quiet
+    // ok/done:false. That quiet result used to make the browser loop spend all 20 passes changing
+    // nothing, with no reason on screen. (A batch skipped only because the deadline had passed is
+    // not this — that is an ordinary short pass, and the next call resumes it.)
+    const readable = batch.filter((e) => cached.has(String(e.fplEntryId))).length;
+    if (readable === 0 && (refusal.reason || fetchFailures > 0)) {
+      return {
+        ok: false,
+        done: false,
+        settledThroughGw: config.settledThroughGw,
+        remainingEntrants: pending.length,
+        error: refusal.reason
+          ? `FPL unavailable: ${refusal.reason}`
+          : `FPL returned no histories this pass (${fetchFailures} of ${missingIds.length} requests failed)`,
+      };
     }
 
     const newRows: (typeof fplClassicEntryGws.$inferInsert)[] = [];
@@ -396,6 +463,10 @@ export async function refreshGameweek(leagueId: string, gw: number, opts?: { off
   if (!config) return { ...empty, ok: false, done: true, settledThroughGw: 0, invalid: true, error: "League configuration not found" };
 
   const active = await getActiveFplGameweek().catch(() => null);
+  // Not `invalid`: the request is fine, FPL is not — retrying later WILL help. Without this an
+  // outage read as lastConcludedGw 0 and came back as a 400 "No gameweek has concluded yet".
+  const statusError = fplStatusUnavailableError(active);
+  if (statusError) return { ...empty, ok: false, done: false, settledThroughGw: config.settledThroughGw, error: statusError };
   const lastConcludedGw = active?.lastConcludedGw ?? 0;
   if (!Number.isInteger(gw) || gw < config.startGameweek || gw > lastConcludedGw) {
     return {

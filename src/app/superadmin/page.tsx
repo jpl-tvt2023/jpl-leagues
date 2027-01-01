@@ -729,6 +729,8 @@ export default function SuperAdminDashboard() {
   const [processRunId, setProcessRunId] = useState<string | null>(null);
   const [processDueGws, setProcessDueGws] = useState<number[] | null>(null);
   const [processGlobalErrors, setProcessGlobalErrors] = useState<string[]>([]);
+  // One line per FPL Classic league the run settled — its final pass message, shown by the button.
+  const [processClassicSummary, setProcessClassicSummary] = useState<string[]>([]);
   const [processLeagues, setProcessLeagues] = useState<LeagueRow[]>([]);
   const [processCurrentSlug, setProcessCurrentSlug] = useState<string | null>(null);
   const [processStartedAt, setProcessStartedAt] = useState<number | null>(null);
@@ -739,12 +741,19 @@ export default function SuperAdminDashboard() {
   const [fplProbeLoading, setFplProbeLoading] = useState(false);
 
   // ── FPL Classic operations ──────────────────────────────────────────────
-  // Deliberately its own section and its own state, kept out of the shared scoring orchestrator by
-  // TWO independent facts — this comment used to claim only the first, which was not enough:
+  // Deliberately its own section and its own state, kept out of the SERVER-SIDE scoring orchestrator
+  // by TWO independent facts — this comment used to claim only the first, which was not enough:
   //   1. it creates no `gameweeks` rows, so it contributes nothing to computePlan's `dueGws`; and
   //   2. computePlan's league query now excludes the format outright. Without (2) the league still
   //      appeared in `plan.leagues` and still received a league-gw POST per due gameweek.
+  // The Run Auto-Processing BUTTON still settles these leagues: once the plan's leagues are done,
+  // handleRunProcessAll runs processFplClassic for each one with pending gameweeks. Before that, the
+  // only way in was this section's own Process button — and JPL India Season 10 sat at GW11 for
+  // seven concluded gameweeks while the main button was pressed every week.
   const [fplClassicLeagues, setFplClassicLeagues] = useState<FplClassicOpsRow[] | null>(null);
+  // Where the listing's pending counts came from. "unavailable" means FPL could not say which
+  // gameweeks have concluded, so a pending count of 0 is unknown, not "up to date".
+  const [fplClassicStatus, setFplClassicStatus] = useState<{ source: string; detail: string } | null>(null);
   const [fplClassicLoading, setFplClassicLoading] = useState(false);
   const [fplClassicBusyId, setFplClassicBusyId] = useState<string | null>(null);
   const [fplClassicLog, setFplClassicLog] = useState<Record<string, string>>({});
@@ -801,15 +810,20 @@ export default function SuperAdminDashboard() {
     }
   }, []);
 
-  const loadFplClassicLeagues = useCallback(async () => {
+  /** Returns what it loaded as well as setting state — Run Auto-Processing reads it straight back. */
+  const loadFplClassicLeagues = useCallback(async (): Promise<{ leagues: FplClassicOpsRow[]; fplStatus: { source: string; detail: string } | null }> => {
     setFplClassicLoading(true);
     try {
       const res = await fetch("/api/superadmin/fpl-classic/leagues");
       if (!res.ok) throw new Error("failed");
       const data = await res.json();
-      setFplClassicLeagues(data.leagues ?? []);
+      const loaded = { leagues: (data.leagues ?? []) as FplClassicOpsRow[], fplStatus: data.fplStatus ?? null };
+      setFplClassicLeagues(loaded.leagues);
+      setFplClassicStatus(loaded.fplStatus);
+      return loaded;
     } catch {
       setFplClassicLeagues([]);
+      return { leagues: [], fplStatus: null };
     } finally {
       setFplClassicLoading(false);
     }
@@ -837,14 +851,20 @@ export default function SuperAdminDashboard() {
    * `gw` omitted = "All pending": the settle sweep. `gw` given = re-fetch that one gameweek for
    * every entrant and overwrite its rows, paged by the `nextOffset` the server hands back.
    */
-  const processFplClassic = useCallback(async (lg: FplClassicOpsRow, gw?: number) => {
+  // Resolves to the last line it logged (null if cancelled), so Run Auto-Processing can repeat the
+  // outcome next to its own button — on a phone the Classic rows are a long scroll away.
+  const processFplClassic = useCallback(async (lg: FplClassicOpsRow, gw?: number): Promise<string | null> => {
     const leagueId = lg.id;
     const CALL_TIMEOUT_MS = 70_000; // just past the function's own 60s ceiling
-    const log = (message: string) => setFplClassicLog((prev) => ({ ...prev, [leagueId]: message }));
+    let lastMessage: string | null = null;
+    const log = (message: string) => {
+      lastMessage = message;
+      setFplClassicLog((prev) => ({ ...prev, [leagueId]: message }));
+    };
     const overwritesSettled = gw !== undefined && gw <= lg.settledThroughGw;
     if (overwritesSettled && !confirm(`Re-fetch GW${gw} from FPL for all ${lg.entrantCount} entrants and overwrite the stored rows?
 
-Frozen awards will not change — use Recompute awards afterward if scores moved.`)) return;
+Frozen awards will not change — use Recompute awards afterward if scores moved.`)) return null;
 
     setFplClassicBusyId(leagueId);
     log("Starting…");
@@ -869,7 +889,7 @@ Frozen awards will not change — use Recompute awards afterward if scores moved
               ? "the sweep timed out server-side. Press Process again — it resumes where it stopped, and each retry is cheaper as histories cache."
               : data?.error ?? `HTTP ${res.status}`;
           log(`Pass ${call} failed: ${detail}`);
-          return;
+          return lastMessage;
         }
         // A held lock or a failed pass returns 200/done:false with nothing accomplished, reported
         // as `settleError`. This used to check only `data.error`, which that path never sets — so
@@ -879,7 +899,7 @@ Frozen awards will not change — use Recompute awards afterward if scores moved
           log(stopReason.includes("already in progress")
             ? "Another sweep holds the lock. If none is running it will clear within 90s — then press Process again."
             : `Pass ${call} stopped: ${stopReason}`);
-          return;
+          return lastMessage;
         }
         const frozen = Array.isArray(data.frozen) && data.frozen.length > 0 ? ` · froze ${data.frozen.join(", ")}` : "";
 
@@ -896,7 +916,7 @@ Frozen awards will not change — use Recompute awards afterward if scores moved
           }
           if (typeof data.nextOffset !== "number" || data.nextOffset <= offset) {
             log(`GW${gw} stopped at ${offset}/${data.total ?? "?"} entrants: no progress this pass. Press Process again.`);
-            return;
+            return lastMessage;
           }
           offset = data.nextOffset;
           log(`GW${gw}: ${offset}/${data.total} entrants processed · ${changed} changed`);
@@ -908,17 +928,15 @@ Frozen awards will not change — use Recompute awards afterward if scores moved
       }
     } catch (err) {
       const aborted = err instanceof DOMException && err.name === "TimeoutError";
-      setFplClassicLog((prev) => ({
-        ...prev,
-        [leagueId]: aborted
-          ? "Timed out waiting for the server. Press Process again — it resumes where it stopped."
-          : `Failed: ${err instanceof Error ? err.message : String(err)}`,
-      }));
+      log(aborted
+        ? "Timed out waiting for the server. Press Process again — it resumes where it stopped."
+        : `Failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       // Always refresh: even a killed pass commits the rows it reached, so the counters move.
       await loadFplClassicLeagues().catch(() => {});
       setFplClassicBusyId(null);
     }
+    return lastMessage;
   }, [loadFplClassicLeagues]);
 
   /** Force-recompute frozen awards. Confirmed first — this overwrites published winners. */
@@ -1031,6 +1049,7 @@ This overwrites winners that have already been announced. The previous winners a
     setProcessRunId(null);
     setProcessDueGws(null);
     setProcessGlobalErrors([]);
+    setProcessClassicSummary([]);
     setProcessLeagues([]);
     setProcessCurrentSlug(null);
     setProcessStartedAt(Date.now());
@@ -1167,6 +1186,26 @@ This overwrites winners that have already been announced. The previous winners a
     } catch (e) {
       console.error("finish call failed:", e);
     }
+
+    // Step 4: FPL Classic leagues. The server-side plan excludes them (see computePlan), so this
+    // button settles them here, through the very loop their own Process button uses — progress and
+    // any stop reason land on each league's row in the FPL Classic section. After `finish`, not
+    // interleaved: this browser-driven run holds no scoring lock, so the Classic sweep's
+    // background-lane FPL calls are not refused, and the two never compete for the FPL budget.
+    const classic = await loadFplClassicLeagues();
+    if (classic.fplStatus?.source === "unavailable") {
+      setProcessGlobalErrors(prev => [
+        ...prev,
+        `FPL Classic leagues not processed: FPL could not say which gameweeks have concluded (${classic.fplStatus?.detail}). Press Process on each one later.`,
+      ]);
+    }
+    for (const lg of classic.leagues) {
+      if (lg.pendingGws <= 0) continue;
+      setProcessCurrentSlug(`${lg.slug} (FPL Classic)`);
+      const outcome = await processFplClassic(lg);
+      setProcessClassicSummary(prev => [...prev, `${lg.name} (FPL Classic): ${outcome ?? "not run"}`]);
+    }
+    setProcessCurrentSlug(null);
     setProcessRunning(false);
   };
 
@@ -2450,10 +2489,16 @@ This overwrites winners that have already been announced. The previous winners a
                   </span>
                 )}
               </div>
+              {processClassicSummary.length > 0 && (
+                <ul className="mt-3 space-y-1 text-xs text-gray-300">
+                  {processClassicSummary.map((line) => <li key={line}>{line}</li>)}
+                </ul>
+              )}
               <p className="text-xs text-gray-500 mt-3">
-                For force-reprocess (recompute every result) or to bypass the FPL conclusion gate, use the
-                affected league&apos;s own admin page (Scoring tab → Reprocess). The buttons there are scoped
-                to one league at a time.
+                Also settles every FPL Classic league with pending gameweeks, once the other leagues are done —
+                progress shows on its row in the FPL Classic section below. For force-reprocess (recompute every
+                result) or to bypass the FPL conclusion gate, use the affected league&apos;s own admin page
+                (Scoring tab → Reprocess). The buttons there are scoped to one league at a time.
               </p>
             </div>
 
@@ -2651,10 +2696,11 @@ This overwrites winners that have already been announced. The previous winners a
 
             {/* ── FPL Classic ────────────────────────────────────────────────
                 A separate section on purpose. These leagues create no `gameweeks` rows AND are
-                excluded by name from computePlan's league query, so the catch-up runner above
-                cannot see them — which is what keeps this format out of the shared scoring
-                orchestrator. The second half is load-bearing: `gameweeks` alone only removes them
-                from the due-gameweek maths, not from the league list. */}
+                excluded by name from computePlan's league query, so the server-side plan cannot
+                see them — which is what keeps this format out of the shared scoring orchestrator.
+                The second half is load-bearing: `gameweeks` alone only removes them from the
+                due-gameweek maths, not from the league list. The Run Auto-Processing button above
+                still settles them, from the browser, once the plan's leagues are done. */}
             <div className="mt-10">
               <div className="mb-4">
                 <h3 className="text-xl font-bold text-white">FPL Classic leagues</h3>
@@ -2665,7 +2711,15 @@ This overwrites winners that have already been announced. The previous winners a
                   and makes no FPL calls. Pick a single <span className="text-gray-300">GW</span> to
                   re-fetch just that gameweek for every entrant and overwrite its stored scores, e.g. after
                   an FPL correction. Already-frozen winners are left alone; use Recompute awards for those.
+                  Run Auto-Processing above also runs All pending for every league here. On a phone, keep
+                  this tab open until the row reports it is done — a backgrounded tab pauses the passes.
                 </p>
+                {fplClassicStatus?.source === "unavailable" && (
+                  <p className="text-amber-300 text-xs mt-2 max-w-3xl">
+                    FPL could not say which gameweeks have concluded ({fplClassicStatus.detail}), so pending
+                    counts below are unknown. Processing now would do nothing — try again in a few minutes.
+                  </p>
+                )}
               </div>
 
               {fplClassicLoading && fplClassicLeagues === null && (
@@ -2684,11 +2738,15 @@ This overwrites winners that have already been announced. The previous winners a
                   const choice = fplClassicGwChoice[lg.id] ?? "all";
                   const chosenGw = choice === "all" ? undefined : choice;
                   const pendingFrom = Math.max(lg.settledThroughGw + 1, lg.startGameweek);
-                  const pendingLabel = pendingFrom > lg.lastConcludedGw
-                    ? "up to date"
-                    : pendingFrom === lg.lastConcludedGw
-                      ? `GW${pendingFrom}`
-                      : `GW${pendingFrom}–GW${lg.lastConcludedGw}`;
+                  // FPL could not say what has concluded: 0 pending means "unknown", never "up to date".
+                  const statusUnknown = fplClassicStatus?.source === "unavailable";
+                  const pendingLabel = statusUnknown
+                    ? "unknown"
+                    : pendingFrom > lg.lastConcludedGw
+                      ? "up to date"
+                      : pendingFrom === lg.lastConcludedGw
+                        ? `GW${pendingFrom}`
+                        : `GW${pendingFrom}–GW${lg.lastConcludedGw}`;
                   const gwOptions: number[] = [];
                   for (let g = lg.lastConcludedGw; g >= lg.startGameweek; g--) gwOptions.push(g);
                   return (
@@ -2704,9 +2762,11 @@ This overwrites winners that have already been announced. The previous winners a
                             <span><span className="text-gray-500">Settled through:</span> GW{lg.settledThroughGw}</span>
                             <span>
                               <span className="text-gray-500">Pending:</span>{" "}
-                              {lg.pendingGws > 0
-                                ? <span className="text-yellow-300">{lg.pendingGws} gameweek{lg.pendingGws === 1 ? "" : "s"}</span>
-                                : <span className="text-green-300">up to date</span>}
+                              {statusUnknown
+                                ? <span className="text-amber-300" title={fplClassicStatus?.detail}>unknown — FPL status unavailable</span>
+                                : lg.pendingGws > 0
+                                  ? <span className="text-yellow-300">{lg.pendingGws} gameweek{lg.pendingGws === 1 ? "" : "s"}</span>
+                                  : <span className="text-green-300">up to date</span>}
                             </span>
                             <span><span className="text-gray-500">Frozen scopes:</span> {lg.frozenScopeCount}</span>
                           </div>

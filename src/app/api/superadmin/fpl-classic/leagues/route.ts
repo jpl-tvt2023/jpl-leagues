@@ -3,7 +3,8 @@
  *
  * The Operations tab's FPL Classic section. One row per fpl-classic league, with everything the
  * superadmin needs to decide whether to hit Process: entrant count, settled-through gameweek,
- * how many concluded gameweeks are still pending, and the last sync error if any.
+ * how many concluded gameweeks are still pending, and the last sync error if any. Plus one
+ * top-level `fplStatus` — when its source is "unavailable", `pendingGws` is unknown, not zero.
  */
 
 import { NextRequest, NextResponse } from "next/server";
@@ -26,6 +27,12 @@ export async function GET(request: NextRequest) {
 
   const active = await getActiveFplGameweek().catch(() => null);
   const lastConcludedGw = active?.lastConcludedGw ?? 0;
+  // Returned so the page can tell "nothing pending" from "FPL could not say". Without it an
+  // outage read as lastConcludedGw 0 → pendingGws 0 → a green "up to date" on a league seven
+  // gameweeks behind, with an empty gameweek picker.
+  const fplStatus = active
+    ? { source: active.source, detail: active.detail }
+    : { source: "unavailable" as const, detail: "status check failed" };
 
   const out = await Promise.all(
     rows.map(async (league) => {
@@ -51,5 +58,5 @@ export async function GET(request: NextRequest) {
     }),
   );
 
-  return NextResponse.json({ leagues: out });
+  return NextResponse.json({ leagues: out, fplStatus });
 }
